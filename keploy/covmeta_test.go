@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -235,5 +236,34 @@ func Total(prices []int) int {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("readBuildFuncs = %v, want %v", got, want)
+	}
+}
+
+// BenchmarkParseMetaFuncs: reading the function names of a large build (300 packages of 470
+// functions, 141k in all, 7 blocks each) from its meta-data file, as the SDK does once per test set.
+func BenchmarkParseMetaFuncs(b *testing.B) {
+	pkgs := make([][]metaFunc, 300)
+	for p := range pkgs {
+		for f := 0; f < 470; f++ {
+			units := make([][5]int, 7)
+			for k := range units {
+				line := 1 + f*24 + 3*k
+				units[k] = [5]int{line, 2, line + 2, 9, 2}
+			}
+			pkgs[p] = append(pkgs[p], metaFunc{
+				name:  fmt.Sprintf("*Service%d.Handle%d", p, f),
+				file:  fmt.Sprintf("example.com/app/svc%03d/file%d.go", p, f/47),
+				units: units,
+			})
+		}
+	}
+	data := encodeMeta(metaFileVersion, pkgs...)
+	b.ReportAllocs()
+	b.ResetTimer() // it also drops reported metrics, so the file's size is reported after it
+	b.ReportMetric(float64(len(data))/(1<<20), "MB-meta")
+	for i := 0; i < b.N; i++ {
+		if _, err := parseMetaFuncs(data, "example.com/app"); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
