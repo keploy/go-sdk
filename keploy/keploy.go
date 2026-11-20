@@ -79,6 +79,10 @@ type coverageRecord struct {
 	// the first record of each test set only, since it is the same for every
 	// test of one build.
 	BuildBlocks map[string][]codeBlock `json:"buildBlocks,omitempty"`
+	// BuildFuncs is file -> the build's functions, with the range of each,
+	// so Keploy can show coverage per function without the app's code. It
+	// goes with BuildBlocks.
+	BuildFuncs map[string][]codeFunc `json:"buildFuncs,omitempty"`
 	// ModulePath, VCSRevision and VCSModified say where the build's code is,
 	// so Keploy can show the app's own code next to its coverage: the main
 	// module's path, and the git commit the binary was built from and whether
@@ -275,7 +279,15 @@ func reportCoverage(testID string) error {
 
 	set := testSetOf(testID)
 	withTable := needsBuildTable(set)
-	record := buildRecord(testID, processed, metaHash(tempDir), withTable)
+	hash := metaHash(tempDir)
+	if withTable && hash != "" {
+		funcs, err := readBuildFuncs(filepath.Join(tempDir, "covmeta."+hash), mainModulePath())
+		if err != nil {
+			log.Printf("[Agent-Warning] Could not read the build's function names (%v). Coverage is sent without them.", err)
+		}
+		processed.funcs = funcs
+	}
+	record := buildRecord(testID, processed, hash, withTable)
 
 	jsonData, err := json.Marshal(record)
 	if err != nil {
@@ -304,6 +316,7 @@ func buildRecord(testID string, processed processedCoverage, hash string, withTa
 	}
 	if withTable {
 		record.BuildBlocks = processed.codeBlocks(false)
+		record.BuildFuncs = processed.funcs
 		src := appBuildSource()
 		record.ModulePath, record.VCSRevision, record.VCSModified = src.modulePath, src.revision, src.modified
 	}
@@ -421,6 +434,9 @@ type processedCoverage struct {
 	executedLines map[string][]int
 	// blocks is file -> every block of the file, run or not, with its count.
 	blocks map[string][]cover.ProfileBlock
+	// funcs is file -> the build's functions; read only for a record that
+	// carries the build table.
+	funcs map[string][]codeFunc
 }
 
 // codeBlocks returns file -> the blocks that ran (onlyRun) or every block.

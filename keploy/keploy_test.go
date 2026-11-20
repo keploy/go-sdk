@@ -319,6 +319,7 @@ func TestBuildRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	processed.funcs = map[string][]codeFunc{"handlers/user.go": {{Name: "GetUser", Span: [4]int{10, 2, 14, 3}}}}
 	setBuildTableSent(t, false, "")
 
 	for _, step := range []struct {
@@ -343,6 +344,13 @@ func TestBuildRecord(t *testing.T) {
 		}
 		if !step.wantTable && rec.BuildBlocks != nil {
 			t.Errorf("%s: BuildBlocks = %v, want none after the set's first test", step.testID, rec.BuildBlocks)
+		}
+		// The functions go with the table, and only with it.
+		if step.wantTable && !reflect.DeepEqual(rec.BuildFuncs, processed.funcs) {
+			t.Errorf("%s: BuildFuncs = %v, want the build's functions", step.testID, rec.BuildFuncs)
+		}
+		if !step.wantTable && rec.BuildFuncs != nil {
+			t.Errorf("%s: BuildFuncs = %v, want none after the set's first test", step.testID, rec.BuildFuncs)
 		}
 		// Where the code is goes with the table, and only with it.
 		wantModule := ""

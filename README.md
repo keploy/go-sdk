@@ -54,6 +54,10 @@ sudo -E keploy-enterprise dedup --rm
 - **Not measured.** When a test's coverage can't be taken (for example, the app
   was not built with `-covermode=atomic`), the SDK tells Keploy why instead
   of sending nothing.
+- **Coverage per function.** With the build's coverage, the SDK sends the name
+  and line range of each function, read from Go's coverage metadata. Keploy
+  then shows coverage function by function even when the app's code is not
+  uploaded. No source files are read.
 
 # keploytest: Go tests under keploy's Universal Mocker
 
