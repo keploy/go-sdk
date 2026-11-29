@@ -226,8 +226,9 @@ func TestTCPRealAppEndToEndConformance(t *testing.T) {
 	}
 
 	// 3. Drop connection mid-test (after START without END) -> SDK must
-	// reconnect, re-send HELLO + INDEX, discard the interrupted window, and
-	// measure the next test cleanly.
+	// reconnect, re-send HELLO + INDEX, keep the unclosed-window mark on the
+	// first post-reconnect test (fail-closed) without leaking interrupted lines,
+	// and measure the following test cleanly.
 	c1.sendCmd(t, "START ts-1/interrupted")
 	if line := c1.readLine(t, 5*time.Second); line != "ACK" && !strings.HasPrefix(line, "ACK ") {
 		t.Fatalf("expected ACK for START ts-1/interrupted, got %q", line)
@@ -271,6 +272,21 @@ func TestTCPRealAppEndToEndConformance(t *testing.T) {
 	if !reflect.DeepEqual(cov4["executedLinesByFile"], cov1["executedLinesByFile"]) {
 		t.Fatalf("reconnected case-4 leaked interrupted window lines:\ncase-4=%v\nwant=%v",
 			cov4["executedLinesByFile"], cov1["executedLinesByFile"])
+	}
+	wantContam := []any{"unclosed:ts-1/interrupted"}
+	if !reflect.DeepEqual(cov4["contaminated"], wantContam) {
+		t.Fatalf("reconnected case-4 contaminated = %v, want %v", cov4["contaminated"], wantContam)
+	}
+	cov5 := runTCPTest(c2, "ts-1/case-5", "/twin?n=5", false)
+	if !reflect.DeepEqual(cov5["executedLinesByFile"], cov1["executedLinesByFile"]) {
+		t.Fatalf("post-recovery case-5 lines mismatch:\ncase-5=%v\nwant=%v",
+			cov5["executedLinesByFile"], cov1["executedLinesByFile"])
+	}
+	if _, contaminated := cov5["contaminated"]; contaminated {
+		t.Fatalf("post-recovery case-5 unexpectedly contaminated: %v", cov5["contaminated"])
+	}
+	if wc, _ := cov5["windowCut"].(bool); wc {
+		t.Fatalf("post-recovery case-5 unexpectedly windowCut: %v", cov5)
 	}
 }
 

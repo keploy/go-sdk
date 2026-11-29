@@ -92,6 +92,15 @@ var (
 	// tcpIndexSent tracks whether INDEX has been written on the current TCP
 	// connection; guarded by controlMu and reset on every new connection.
 	tcpIndexSent bool
+	// tcpInterruptedTestID is the test whose START was taken on a collector
+	// connection that ended before its END came; guarded by controlMu. Its
+	// window stays open, as on the unix path when an END never comes, so the
+	// next START runs the unclosed-window logic: that test is marked
+	// "unclosed:<id>" and the interrupted test's goroutines are tracked as
+	// lingering tails, never counted as the next test's own coverage. Its END
+	// on a later connection is not taken (no START/END pair across a
+	// reconnect). Cleared by the next START.
+	tcpInterruptedTestID string
 )
 
 func setTCPSink(s *tcpSink) {
@@ -208,18 +217,41 @@ func tcpAckLine(coverageActive bool) string {
 	return "ACK proto=3 caps=" + caps + "\n"
 }
 
-// resetForNewTCPConnection discards any half-open test window from a dropped
-// connection and re-arms INDEX delivery for the new connection.
+// resetForNewTCPConnection runs when a collector connection starts or ends.
+// A test window still open (its START taken, its END not yet) is NOT
+// discarded: it stays open and is noted as interrupted, so the next START
+// handles it exactly as an unclosed window (contamination marks and
+// lingering-tail tracking) and its END on a later connection is refused
+// (tcpEndOfInterrupted). INDEX is re-armed for the new connection.
 func resetForNewTCPConnection() {
 	controlMu.Lock()
-	currentTestID = ""
-	prevTestID = ""
-	activeTracking = false
-	activeTruncatedStart = false
-	startGids = nil
-	startIdleStates = nil
-	activeContaminated = nil
+	if currentTestID != "" {
+		tcpInterruptedTestID = currentTestID
+	}
 	tcpIndexSent = false
+	controlMu.Unlock()
+}
+
+// tcpEndOfInterrupted reports whether command is the END of the test whose
+// START was taken on a collector connection that has since ended.
+func tcpEndOfInterrupted(command string) (string, bool) {
+	action, id, ok := strings.Cut(command, " ")
+	if !ok || action != "END" || id == "" {
+		return "", false
+	}
+	controlMu.Lock()
+	defer controlMu.Unlock()
+	return id, tcpInterruptedTestID != "" && tcpInterruptedTestID == id && currentTestID == id
+}
+
+// tcpNoteCommandRun clears the interrupted mark once a START has run: that
+// START handled (or discarded) the interrupted window.
+func tcpNoteCommandRun(command string) {
+	if action, _, _ := strings.Cut(command, " "); action != "START" {
+		return
+	}
+	controlMu.Lock()
+	tcpInterruptedTestID = ""
 	controlMu.Unlock()
 }
 
@@ -282,39 +314,46 @@ func (c *tcpClient) isStopped() bool {
 func (c *tcpClient) run() {
 	defer close(c.doneCh)
 	backoff := tcpReconnectInit
-	loggedFail := false
+	// quiet is set once a failure was logged, and cleared only by a
+	// connection that served a command: a peer that accepts and closes at
+	// once (a mesh sidecar whose upstream is down, a crash-looping collector)
+	// is logged once, not on every redial.
+	quiet := false
 
 	for !c.isStopped() {
 		conn, err := net.DialTimeout("tcp", c.endpoint, tcpDialTimeout)
 		if err != nil {
-			if !c.isStopped() && !loggedFail {
-				loggedFail = true
+			if !c.isStopped() && !quiet {
+				quiet = true
 				log.Printf("[keploy coverage] could not reach collector at %s (%v); retrying in background (tests remain unmeasured until connected)", c.endpoint, err)
 			}
-			if !c.sleep(backoff) {
+		} else {
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetKeepAlive(true)
+				_ = tc.SetKeepAlivePeriod(tcpKeepAlivePeriod)
+			}
+			served, err := c.serveConn(conn)
+			if c.isStopped() {
 				return
 			}
-			if backoff < tcpReconnectMax {
-				backoff *= 2
-				if backoff > tcpReconnectMax {
-					backoff = tcpReconnectMax
-				}
+			// Only a connection that carried a command proves the collector
+			// is up: only then does the backoff start again from its floor.
+			if served {
+				backoff, quiet = tcpReconnectInit, false
 			}
-			continue
-		}
-
-		// Connected: reset backoff and failure-log latch.
-		backoff = tcpReconnectInit
-		loggedFail = false
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetKeepAlive(true)
-			_ = tc.SetKeepAlivePeriod(tcpKeepAlivePeriod)
-		}
-		if err := c.serveConn(conn); err != nil && !c.isStopped() {
-			log.Printf("[keploy coverage] collector connection to %s ended (%v); reconnecting", c.endpoint, err)
+			if !quiet {
+				quiet = true
+				if err == nil {
+					err = errors.New("closed by the collector")
+				}
+				log.Printf("[keploy coverage] collector connection to %s ended (%v); reconnecting", c.endpoint, err)
+			}
 		}
 		if !c.sleep(backoff) {
 			return
+		}
+		if backoff *= 2; backoff > tcpReconnectMax {
+			backoff = tcpReconnectMax
 		}
 	}
 }
@@ -330,12 +369,14 @@ func (c *tcpClient) sleep(d time.Duration) bool {
 	}
 }
 
-func (c *tcpClient) serveConn(conn net.Conn) error {
+// serveConn runs one collector connection until it ends. served reports
+// whether the collector sent at least one command on it.
+func (c *tcpClient) serveConn(conn net.Conn) (served bool, err error) {
 	c.connMu.Lock()
 	if c.isStopped() {
 		c.connMu.Unlock()
 		_ = conn.Close()
-		return nil
+		return false, nil
 	}
 	c.activeConn = conn
 	c.connMu.Unlock()
@@ -354,12 +395,12 @@ func (c *tcpClient) serveConn(conn net.Conn) error {
 		_ = conn.Close()
 	}()
 
-	hello, err := buildTCPHello()
-	if err != nil {
-		return fmt.Errorf("encode HELLO: %w", err)
+	hello, herr := buildTCPHello()
+	if herr != nil {
+		return false, fmt.Errorf("encode HELLO: %w", herr)
 	}
 	if err := sink.writeLine(hello); err != nil {
-		return fmt.Errorf("write HELLO: %w", err)
+		return false, fmt.Errorf("write HELLO: %w", err)
 	}
 
 	// On a reconnect (once coverage metadata is already loaded), re-send INDEX
@@ -376,36 +417,49 @@ func (c *tcpClient) serveConn(conn net.Conn) error {
 	scanner.Buffer(make([]byte, 0, 4*1024), maxTCPCommandBytes)
 	for scanner.Scan() {
 		if c.isStopped() {
-			return nil
+			return served, nil
 		}
 		trimmed := strings.TrimSpace(strings.TrimRight(scanner.Text(), "\r"))
 		if trimmed == "" {
+			continue
+		}
+		served = true
+		if id, ok := tcpEndOfInterrupted(trimmed); ok {
+			// STARTed on a connection that has ended: not this one's to take.
+			log.Printf("[keploy coverage] END for %q came on a new collector connection, after the one its START came on ended: its coverage is not sent", id)
+			if err := sink.writeLine("IGNORED " + id + "\n"); err != nil {
+				return served, fmt.Errorf("write IGNORED: %w", err)
+			}
+			if err := sink.writeLine(tcpAckLine(false)); err != nil {
+				return served, fmt.Errorf("write ACK after IGNORED: %w", err)
+			}
 			continue
 		}
 		if trimmed == tableAsk {
 			// KTB1 table streaming uses the Unix data socket; on TCP fail closed
 			// without touching /tmp/coverage_data.sock and unblock the peer.
 			if err := sink.writeLine(tcpAckLine(false)); err != nil {
-				return fmt.Errorf("write TABLE ACK: %w", err)
+				return served, fmt.Errorf("write TABLE ACK: %w", err)
 			}
 			continue
 		}
 		reply := runCommand(trimmed)
+		tcpNoteCommandRun(trimmed)
 		if strings.HasPrefix(reply, "IGNORED") {
 			action, id, ok := strings.Cut(trimmed, " ")
 			if ok && id != "" && (action == "START" || action == "END") {
 				if err := sink.writeLine("IGNORED " + id + "\n"); err != nil {
-					return fmt.Errorf("write IGNORED: %w", err)
+					return served, fmt.Errorf("write IGNORED: %w", err)
 				}
 			}
 			if err := sink.writeLine(tcpAckLine(false)); err != nil {
-				return fmt.Errorf("write ACK after IGNORED: %w", err)
+				return served, fmt.Errorf("write ACK after IGNORED: %w", err)
 			}
 			continue
 		}
 		if err := sink.writeLine(reply); err != nil {
-			return fmt.Errorf("write ACK: %w", err)
+			return served, fmt.Errorf("write ACK: %w", err)
 		}
 	}
-	return scanner.Err()
+	return served, scanner.Err()
 }
