@@ -144,6 +144,10 @@ var (
 // (which runs after this package's init), so coverage metadata and INDEX are
 // read and sent lazily on the first START rather than from init.
 func init() {
+	if endpoint := strings.TrimSpace(os.Getenv(coverageEndpointEnv)); endpoint != "" {
+		startTCPClient(endpoint)
+		return
+	}
 	if _, err := startControlServer(controlSocketPath); err != nil {
 		log.Printf("[keploy coverage] could not listen for Keploy's coverage commands on %s, so no test of this run is measured: %v", controlSocketPath, err)
 	}
@@ -245,6 +249,24 @@ func maybeSendIndexLocked() {
 	if meta == nil {
 		return
 	}
+	if currentTCPSink() != nil {
+		if tcpIndexSent {
+			return
+		}
+		tbl, err := loadTable()
+		if err != nil || tbl == nil {
+			return
+		}
+		payload, err := tbl.indexBytes()
+		if err != nil {
+			return
+		}
+		if err := deliverRecord(payload); err != nil {
+			return
+		}
+		tcpIndexSent = true
+		return
+	}
 	fi, statErr := os.Stat(dataSocketPath)
 	if statErr != nil {
 		if indexSent && indexSockInfo != nil {
@@ -266,7 +288,7 @@ func maybeSendIndexLocked() {
 	if err != nil {
 		return
 	}
-	if err := sendRecord(payload); err != nil {
+	if err := deliverRecord(payload); err != nil {
 		return
 	}
 	indexSent = true
@@ -744,7 +766,7 @@ func sendLost(test string) {
 func sendBackgroundWithMeta(after, before string, lines map[string][]int, afterCut bool) error {
 	data, err := encodeBackgroundWithMeta(after, before, lines, afterCut)
 	if err == nil {
-		err = sendRecord(data)
+		err = deliverRecord(data)
 	}
 	if err != nil {
 		bgLost++
@@ -916,7 +938,7 @@ func reportCoverage(testID string) error {
 	if err != nil {
 		return err
 	}
-	return sendRecord(data)
+	return deliverRecord(data)
 }
 
 // encodeRecordWithBlocks encodes a test's coverage record without windowCut or
