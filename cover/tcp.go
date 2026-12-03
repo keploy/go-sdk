@@ -2,9 +2,12 @@ package cover
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -57,6 +60,7 @@ type tcpHelloPayload struct {
 	PodUID                string `json:"podUid,omitempty"`
 	PodName               string `json:"podName,omitempty"`
 	SessionID             string `json:"sessionId,omitempty"`
+	ProcessNonce          string `json:"processNonce,omitempty"`
 	BuildID               string `json:"buildId,omitempty"`
 	WindowCut             bool   `json:"windowCut"`
 	Contaminated          bool   `json:"contaminated"`
@@ -65,6 +69,52 @@ type tcpHelloPayload struct {
 	AckID                 bool   `json:"ackId"`
 	AsyncExecutors        bool   `json:"asyncExecutors"`
 	ListenerContamination bool   `json:"listenerContamination"`
+}
+
+var (
+	tcpProcessNonceOnce sync.Once
+	tcpProcessNonceVal  string
+)
+
+// newProcessNonceWithErr generates a 128-bit lowercase hex per-process nonce
+// from r. Returns ("", err) if r is nil or returns an error/short read so two
+// processes can never collide on a deterministic fallback; the empty field is
+// omitted from HELLO (omitempty) and k8s-proxy fails closed. Note: on Go
+// 1.24+, crypto/rand.Reader never returns an error (OS entropy failure is fatal
+// in the runtime); the "" fallback applies to Go 1.21-1.23 builds and custom
+// readers.
+func newProcessNonceWithErr(r io.Reader) (string, error) {
+	if r == nil {
+		return "", errors.New("nil entropy reader")
+	}
+	var b [16]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// newProcessNonce generates a 128-bit lowercase hex per-process nonce from r,
+// returning "" if r cannot supply 16 random bytes.
+func newProcessNonce(r io.Reader) string {
+	nonce, err := newProcessNonceWithErr(r)
+	if err != nil {
+		return ""
+	}
+	return nonce
+}
+
+// currentProcessNonce returns this process's stable random nonce, generated
+// once per process on first use.
+func currentProcessNonce() string {
+	tcpProcessNonceOnce.Do(func() {
+		nonce, err := newProcessNonceWithErr(rand.Reader)
+		if err != nil {
+			log.Printf("[keploy coverage] could not generate processNonce (%v); the collector cannot tell this process's reconnects from another process's", err)
+		}
+		tcpProcessNonceVal = nonce
+	})
+	return tcpProcessNonceVal
 }
 
 // tcpSink writes line-oriented frames onto one active TCP collector connection
@@ -192,6 +242,7 @@ func buildTCPHello() (string, error) {
 		PodUID:                strings.TrimSpace(os.Getenv(dedupPodUIDEnv)),
 		PodName:               strings.TrimSpace(os.Getenv(dedupPodNameEnv)),
 		SessionID:             strings.TrimSpace(os.Getenv(dedupSessionIDEnv)),
+		ProcessNonce:          currentProcessNonce(),
 		BuildID:               bid,
 		WindowCut:             windowCut,
 		Contaminated:          true,
