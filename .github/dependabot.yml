@@ -1,0 +1,24 @@
+# Weekly, grouped Dependabot updates for the Go SDK.
+# Grouping keeps the PR count to at most two a week (one for Actions,
+# one for Go modules) instead of one PR per dependency; groups are
+# labelled so reviewers can merge or close by class.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns:
+          - "*"
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      go-dependencies:
+        patterns:
+          - "*"
