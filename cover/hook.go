@@ -153,13 +153,10 @@ func init() {
 	}
 }
 
-// startControlServer binds the Unix socket at path, replacing a stale one,
-// and returns its listener once it is bound, serving Keploy's commands on a
-// goroutine until the listener is closed.
+// startControlServer binds the Unix socket at path and serves Keploy's commands.
+// Leave stale sockets in place too: another process could bind between a
+// liveness check and an unlink.
 func startControlServer(path string) (net.Listener, error) {
-	if err := os.RemoveAll(path); err != nil {
-		return nil, fmt.Errorf("remove the old control socket: %w", err)
-	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err
