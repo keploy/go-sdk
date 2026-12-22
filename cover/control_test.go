@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -128,6 +129,79 @@ func startTestServer(t *testing.T) string {
 	}
 	_ = c.Close()
 	return path
+}
+
+func TestControlServerPreservesOccupiedPaths(t *testing.T) {
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(shortTempDir(t), "file")
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		requireBindConflict(t, path)
+	})
+	t.Run("symlink", func(t *testing.T) {
+		dir := shortTempDir(t)
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(dir, link); err != nil {
+			t.Fatal(err)
+		}
+		requireBindConflict(t, link)
+	})
+	t.Run("directory", func(t *testing.T) {
+		dir := shortTempDir(t)
+		file := filepath.Join(dir, "marker")
+		if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		requireBindConflict(t, dir)
+		b, err := os.ReadFile(file)
+		if err != nil || string(b) != "keep" {
+			t.Fatalf("directory marker = %q, %v; want keep", b, err)
+		}
+	})
+	t.Run("stale socket", func(t *testing.T) {
+		path := filepath.Join(shortTempDir(t), "stale.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln.SetUnlinkOnClose(false)
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+		requireBindConflict(t, path)
+	})
+	t.Run("live listener", func(t *testing.T) {
+		stubCoverage(t, nil, nil)
+		path := startTestServer(t)
+		if got := send(t, path, "START set/a"); got != replyStartUnasked {
+			t.Fatalf("START replied %q, want %q", got, replyStartUnasked)
+		}
+		requireBindConflict(t, path)
+		if got := send(t, path, "END set/a"); got != replyTaken {
+			t.Fatalf("END replied %q, want %q", got, replyTaken)
+		}
+	})
+}
+
+func requireBindConflict(t *testing.T, path string) {
+	t.Helper()
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := startControlServer(path)
+	if ln != nil {
+		_ = ln.Close()
+		t.Fatal("listener bound an occupied path")
+	}
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("startControlServer error = %v, want EADDRINUSE", err)
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("occupied path changed: %s (lstat: %v)", path, err)
+	}
 }
 
 // send sends one command and returns the SDK's answer: the line it wrote
