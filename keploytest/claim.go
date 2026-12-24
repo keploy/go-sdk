@@ -86,16 +86,77 @@ func claimRun(getenv func(string) string, args []string, pid, ppid int) joining 
 	return j
 }
 
-// listing reports whether the binary was asked to list its tests
-// (-test.list): it runs no test.
+// testBoolFlags lists the boolean flags registered by package testing, so
+// listing can parse argv before testing.Init runs without mutating
+// flag.CommandLine.
+var testBoolFlags = map[string]bool{
+	"test.artifacts":    true,
+	"test.benchmem":     true,
+	"test.failfast":     true,
+	"test.fullpath":     true,
+	"test.fuzzworker":   true,
+	"test.paniconexit0": true,
+	"test.short":        true,
+	"test.v":            true,
+}
+
+func isBoolFlag(name string) bool {
+	if f := flag.Lookup(name); f != nil {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok {
+			return bf.IsBoolFlag()
+		}
+		return false
+	}
+	return testBoolFlags[name]
+}
+
+// listing reports whether the binary was asked to list its tests with a
+// non-empty effective -test.list pattern, following Go's flag parsing rules:
+// scanning stops at "--" or the first non-flag argument, repeated flags take
+// the last value, and non-boolean or unknown flags without "=" consume the
+// next argument.
 func listing(args []string) bool {
-	for _, a := range args[min(1, len(args)):] {
-		a = strings.TrimLeft(a, "-")
-		if a == "test.list" || strings.HasPrefix(a, "test.list=") {
-			return true
+	pattern := ""
+	for i := 1; i < len(args); i++ {
+		s := args[i]
+		if len(s) < 2 || s[0] != '-' {
+			break // non-flag argument stops flag parsing
+		}
+		numMinuses := 1
+		if s[1] == '-' {
+			numMinuses++
+			if len(s) == 2 { // "--" terminates the flags
+				break
+			}
+		}
+		name := s[numMinuses:]
+		if len(name) == 0 || name[0] == '-' || name[0] == '=' {
+			break // bad flag syntax
+		}
+		value := ""
+		hasValue := false
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			value = name[eq+1:]
+			name = name[:eq]
+			hasValue = true
+		}
+		if name == "test.list" {
+			if hasValue {
+				pattern = value
+				continue
+			}
+			if i+1 >= len(args) {
+				return false // missing argument; flag.Parse fails
+			}
+			i++
+			pattern = args[i]
+			continue
+		}
+		if !hasValue && !isBoolFlag(name) {
+			i++
 		}
 	}
-	return false
+	return pattern != ""
 }
 
 // packageKey is the binary's package directory relative to the keploy
