@@ -240,6 +240,93 @@ func TestAListingRunsInert(t *testing.T) {
 	}
 }
 
+func TestListing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"no args", nil, false},
+		{"program only", []string{"x.test"}, false},
+		{"single-dash equals pattern", []string{"x.test", "-test.list=."}, true},
+		{"double-dash equals pattern", []string{"x.test", "--test.list=."}, true},
+		{"single-dash space pattern", []string{"x.test", "-test.list", "."}, true},
+		{"double-dash space pattern", []string{"x.test", "--test.list", "."}, true},
+		{"pattern with equals", []string{"x.test", "-test.list=a=b"}, true},
+		{"empty equals", []string{"x.test", "-test.list="}, false},
+		{"double-dash empty equals", []string{"x.test", "--test.list="}, false},
+		{"empty space arg", []string{"x.test", "-test.list", ""}, false},
+		{"double-dash empty space arg", []string{"x.test", "--test.list", ""}, false},
+		{"missing value", []string{"x.test", "-test.list"}, false},
+		{"repeated pattern then empty equals", []string{"x.test", "-test.list=.", "-test.list="}, false},
+		{"repeated pattern then empty space", []string{"x.test", "-test.list=.", "-test.list", ""}, false},
+		{"repeated empty then pattern", []string{"x.test", "-test.list=", "-test.list=."}, true},
+		{"repeated empty space then pattern", []string{"x.test", "-test.list", "", "-test.list", "."}, true},
+		{"repeated pattern then missing value", []string{"x.test", "-test.list=.", "-test.list"}, false},
+		{"positional test.list", []string{"x.test", "test.list"}, false},
+		{"positional test.list=.", []string{"x.test", "test.list=."}, false},
+		{"positional before flag", []string{"x.test", "pos", "-test.list=."}, false},
+		{"single dash before flag", []string{"x.test", "-", "-test.list=."}, false},
+		{"after flag terminator", []string{"x.test", "--", "-test.list=."}, false},
+		{"pattern before flag terminator", []string{"x.test", "-test.list=.", "--", "-test.list="}, true},
+		{"triple dash invalid flag", []string{"x.test", "---test.list=."}, false},
+		{"value of -test.run equals", []string{"x.test", "-test.run=-test.list=."}, false},
+		{"value of -test.run space", []string{"x.test", "-test.run", "-test.list=."}, false},
+		{"value of -test.run positional-like", []string{"x.test", "-test.run", "test.list"}, false},
+		{"bool flag before -test.list", []string{"x.test", "-test.v", "-test.list=."}, true},
+		{"unknown flag before -test.list", []string{"x.test", "-custom", "-test.list=."}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := listing(tc.args); got != tc.want {
+				t.Fatalf("listing(%q) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestListFlagEnforcesAgentVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantInert bool
+	}{
+		{"empty equals", []string{"-test.list="}, false},
+		{"empty space", []string{"-test.list", ""}, false},
+		{"repeated pattern then empty", []string{"-test.list=.", "-test.list="}, false},
+		{"positional test.list", []string{"test.list"}, false},
+		{"after terminator", []string{"--", "-test.list=."}, false},
+		{"real list pattern", []string{"-test.list=."}, true},
+		{"repeated empty then pattern", []string{"-test.list=", "-test.list=."}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newFakeAgent(t)
+			a.onEnd("TestChildBody", fail("mock verdict failed"))
+			r := runChild(t, a.active(), "", "^TestChildBody$", tc.args...)
+			if tc.wantInert {
+				if r.code != 0 || strings.Contains(r.out, bodyRan) || !strings.Contains(r.out, "TestChildBody") {
+					t.Fatalf("exit %d, want list output without running body:\n%s", r.code, r.out)
+				}
+				if got := a.claimed(); len(got) != 0 {
+					t.Fatalf("claims %v, want none", got)
+				}
+				if got := a.got(); len(got) != 0 {
+					t.Fatalf("calls %v, want none", got)
+				}
+				return
+			}
+			if r.code == 0 || r.status("TestChildBody") != "FAIL" || !strings.Contains(r.out, bodyRan) || !strings.Contains(r.out, "mock verdict failed") {
+				t.Fatalf("exit %d, status %q, want FAIL with agent verdict:\n%s", r.code, r.status("TestChildBody"), r.out)
+			}
+			if got := a.claimed(); len(got) != 1 {
+				t.Fatalf("claims %v, want 1 claim", got)
+			}
+			if got := strings.Join(a.got(), "; "); got != "begin TestChildBody; end TestChildBody passed" {
+				t.Fatalf("calls %q, want begin and end for TestChildBody", got)
+			}
+		})
+	}
+}
+
 // A go test that would run two test binaries at once is refused before the
 // claim, and the refusal is told to keploy's agent, so the run's verdict
 // names it. An agent that does not take it (an older keploy) leaves the
