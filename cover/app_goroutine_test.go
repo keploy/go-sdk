@@ -2983,3 +2983,168 @@ func TestRealGoApp_GapBornAndEndSeenCarryOverFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestRealGoApp_SecondKeepAliveSpanningStartAfterIdleEnd(t *testing.T) {
+	const appSrc = `package main
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+)
+
+var (
+	entered = make(chan struct{}, 1)
+	release = make(chan struct{}, 1)
+)
+
+type countingConn struct {
+	net.Conn
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	return c.Conn.Read(p)
+}
+
+type countingListener struct {
+	net.Listener
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &countingConn{Conn: c}, nil
+}
+
+func respond(w http.ResponseWriter) {
+	_, _ = fmt.Fprint(w, "ok")
+}
+
+func handle(w http.ResponseWriter, r *http.Request) {
+	entered <- struct{}{}
+	<-release
+	respond(w)
+}
+
+func main() {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	if os.Getenv("WRAP") == "1" {
+		ln = &countingListener{Listener: ln}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hold", handle)
+	mux.HandleFunc("/enter", func(w http.ResponseWriter, r *http.Request) {
+		<-entered
+		_, _ = fmt.Fprint(w, "entered")
+	})
+	mux.HandleFunc("/release", func(w http.ResponseWriter, r *http.Request) {
+		release <- struct{}{}
+		_, _ = fmt.Fprint(w, "released")
+	})
+	fmt.Println(ln.Addr().String())
+	if err := http.Serve(ln, mux); err != nil {
+		panic(err)
+	}
+}
+`
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"go.mod":  "module example.org/keepalive\n\ngo 1.21\n",
+		"main.go": appSrc,
+	})
+	for _, tc := range []struct {
+		name string
+		wrap string
+	}{
+		{"ordinary keep-alive", "0"},
+		{"wrapped net.Conn keep-alive", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newKeploySide(t)
+			hook := hookCopy(t, k.sock, k.data)
+			bin, _ := stage(t, hook, root, nil)
+			a := startWithEnv(t, bin, "KEPLOY_GO_END_WAIT_MS=200", "WRAP="+tc.wrap)
+
+			kaClient := &http.Client{Transport: &http.Transport{MaxIdleConns: 1, MaxIdleConnsPerHost: 1, DisableKeepAlives: false}}
+			ctrlClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			t.Cleanup(kaClient.CloseIdleConnections)
+
+			get := func(c *http.Client, path string) bool {
+				var reused bool
+				req, err := http.NewRequest("GET", "http://"+a.addr+path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+					GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+				}))
+				resp, err := c.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				return reused
+			}
+
+			runHeld := func() <-chan bool {
+				done := make(chan bool, 1)
+				go func() {
+					done <- get(kaClient, "/hold")
+				}()
+				get(ctrlClient, "/enter")
+				return done
+			}
+
+			// First request spans START T0, finishes to idle keep-alive read before END T0.
+			done0 := runHeld()
+			if got := send(t, k.sock, "START set-0/T0"); got != replyStartUnasked {
+				t.Fatalf("START set-0/T0: %q", got)
+			}
+			get(ctrlClient, "/release")
+			<-done0
+			time.Sleep(25 * time.Millisecond)
+			if got := send(t, k.sock, "END set-0/T0"); got != replyTaken {
+				t.Fatalf("END set-0/T0: %q", got)
+			}
+			readNextRecord(t, k, a)
+
+			// Second request on the same reused keep-alive connection spans START T1 at the same wait.
+			done1 := runHeld()
+			if got := send(t, k.sock, "START set-0/T1"); got != replyStartUnasked {
+				t.Fatalf("START set-0/T1: %q", got)
+			}
+			get(ctrlClient, "/release")
+			reused := <-done1
+			if !reused {
+				t.Fatal("expected second /hold request to reuse the keep-alive connection")
+			}
+			time.Sleep(25 * time.Millisecond)
+			if got := send(t, k.sock, "END set-0/T1"); got != replyTaken {
+				t.Fatalf("END set-0/T1: %q", got)
+			}
+			rec1 := readNextRecord(t, k, a)
+			if rec1["windowCut"] != true {
+				t.Fatalf("T1 missed windowCut for second keep-alive request spanning START: %v", rec1)
+			}
+
+			// Control: connection stays idle across START T2 -> END T2.
+			if got := send(t, k.sock, "START set-0/T2"); got != replyStartUnasked {
+				t.Fatalf("START set-0/T2: %q", got)
+			}
+			if got := send(t, k.sock, "END set-0/T2"); got != replyTaken {
+				t.Fatalf("END set-0/T2: %q", got)
+			}
+			rec2 := readNextRecord(t, k, a)
+			if _, hasCut := rec2["windowCut"]; hasCut {
+				t.Fatalf("idle control T2 unexpectedly got windowCut: %v", rec2)
+			}
+		})
+	}
+}

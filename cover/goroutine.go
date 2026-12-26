@@ -1119,10 +1119,11 @@ func snapshotStartBaseline(snap goroutineSnapshot, covered map[string]bool, igno
 }
 
 // recordCompleteEndSnapshot refreshes lastCompleteGids with all live non-SDK
-// goroutine IDs from a complete END snapshot and records a zero quiescent
+// goroutine IDs from a complete END snapshot and sets a zero quiescent
 // signature in lastQuiescentSigs for each live non-SDK, non-app-relevant
-// goroutine that does not yet have an entry (such as a keep-alive connection
-// dialed during the test or a third-party library goroutine started lazily).
+// goroutine (such as a keep-alive connection dialed during the test, a
+// third-party library goroutine started lazily, or a connection that returned
+// to an idle read loop after being baselined mid-handler at an earlier START).
 // If that goroutine later enters an app handler or callback before the next
 // START, START observes the prior non-app idle entry and fails closed as
 // drifted. Called with controlMu held.
@@ -1133,7 +1134,7 @@ func recordCompleteEndSnapshot(snap goroutineSnapshot, covered map[string]bool, 
 			continue
 		}
 		complete[gid] = struct{}{}
-		if _, exists := lastQuiescentSigs[gid]; !exists && !isAppRelevantGoroutineWithIgnore(g, snap.selfID, covered, ignore) {
+		if !isAppRelevantGoroutineWithIgnore(g, snap.selfID, covered, ignore) {
 			lastQuiescentSigs[gid] = goroutineSig{}
 		}
 	}

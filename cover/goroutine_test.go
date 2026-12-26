@@ -3744,3 +3744,88 @@ func TestV3WireRepliesAndRecordsAgainstCollectorParsers(t *testing.T) {
 		t.Fatalf("decoded background record mismatch: %+v", decBG)
 	}
 }
+
+func TestIdleEndRefreshesStaleActiveSignature(t *testing.T) {
+	covered := map[string]bool{"main": true}
+	busy := &goroutineInfo{
+		id:           40,
+		baseStatus:   "chan receive",
+		topLine:      "/app/main.go:17",
+		frames:       []string{"main.handle", "net/http.serverHandler.ServeHTTP", "net/http.(*conn).serve"},
+		framePkgs:    []string{"main", "net/http", "net/http"},
+		frameLines:   []string{"/app/main.go:17", "", ""},
+		createdByPkg: "net/http",
+		createdByFn:  "net/http.(*Server).Serve",
+	}
+	ordinaryIdle := &goroutineInfo{
+		id:           40,
+		baseStatus:   "IO wait",
+		topLine:      "/go/netpoll.go:351",
+		frames:       []string{"internal/poll.runtime_pollWait", "internal/poll.(*FD).Read", "net.(*conn).Read", "net/http.(*connReader).Read", "bufio.(*Reader).fill", "bufio.(*Reader).Peek", "net/http.(*conn).serve"},
+		framePkgs:    []string{"internal/poll", "internal/poll", "net", "net/http", "bufio", "bufio", "net/http"},
+		frameLines:   make([]string, 7),
+		createdByPkg: "net/http",
+		createdByFn:  "net/http.(*Server).Serve",
+	}
+	wrappedIdle := &goroutineInfo{
+		id:           40,
+		baseStatus:   "IO wait",
+		topLine:      "/go/netpoll.go:351",
+		frames:       []string{"internal/poll.runtime_pollWait", "internal/poll.(*FD).Read", "net.(*conn).Read", "main.(*countingConn).Read", "net/http.(*connReader).Read", "bufio.(*Reader).fill", "bufio.(*Reader).Peek", "net/http.(*conn).serve"},
+		framePkgs:    []string{"internal/poll", "internal/poll", "net", "main", "net/http", "bufio", "bufio", "net/http"},
+		frameLines:   make([]string, 8),
+		createdByPkg: "net/http",
+		createdByFn:  "net/http.(*Server).Serve",
+	}
+	if !isIdleWrappedHTTPKeepAlive(wrappedIdle, covered) {
+		t.Fatal("wrappedIdle fixture must satisfy isIdleWrappedHTTPKeepAlive")
+	}
+
+	for _, tc := range []struct {
+		name    string
+		idle    *goroutineInfo
+		t1Start *goroutineInfo
+		wantCut bool
+	}{
+		{"ordinary keep-alive second request spanning START", ordinaryIdle, busy, true},
+		{"wrapped net.Conn keep-alive second request spanning START", wrappedIdle, busy, true},
+		{"ordinary keep-alive idle control", ordinaryIdle, ordinaryIdle, false},
+		{"wrapped net.Conn keep-alive idle control", wrappedIdle, wrappedIdle, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envEndWaitMS, "0")
+			h := newGapHarness(t,
+				lines(appFile, 1), none(),
+				lines(workerFile, 9),
+			)
+			h.ask("repro")
+			cur := goroutineSnapshot{all: map[uint64]*goroutineInfo{1: {id: 1}}}
+			snapshotGoroutines = func() goroutineSnapshot { return cur }
+
+			// First request spans START T0 and completes to idle before END T0.
+			cur = goroutineSnapshot{all: map[uint64]*goroutineInfo{1: {id: 1}, 40: busy}}
+			h.do("START set-0/T0", replyStartAskedBy("repro"))
+			cur = goroutineSnapshot{all: map[uint64]*goroutineInfo{1: {id: 1}, 40: tc.idle}}
+			h.do("END set-0/T0", replyTaken)
+			if lastQuiescentSigs[40].active {
+				t.Fatalf("after complete idle END T0: lastQuiescentSigs[40] = %+v, want active=false", lastQuiescentSigs[40])
+			}
+
+			// Second window on the same keep-alive connection.
+			cur = goroutineSnapshot{all: map[uint64]*goroutineInfo{1: {id: 1}, 40: tc.t1Start}}
+			h.do("START set-0/T1", replyStartAskedBy("repro"))
+			cur = goroutineSnapshot{all: map[uint64]*goroutineInfo{1: {id: 1}, 40: tc.idle}}
+			h.do("END set-0/T1", replyTaken)
+			rec := h.test("set-0/T1")
+			gotCut := rec["windowCut"] == true
+			if gotCut != tc.wantCut {
+				t.Fatalf("T1 windowCut = %v, want %v (record: %v)", gotCut, tc.wantCut, rec)
+			}
+			if !tc.wantCut {
+				if _, hasCont := rec["contaminated"]; hasCont {
+					t.Fatalf("idle control T1 unexpectedly contaminated: %v", rec)
+				}
+			}
+		})
+	}
+}
