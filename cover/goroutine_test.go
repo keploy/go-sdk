@@ -3744,3 +3744,285 @@ func TestV3WireRepliesAndRecordsAgainstCollectorParsers(t *testing.T) {
 		t.Fatalf("decoded background record mismatch: %+v", decBG)
 	}
 }
+
+func TestLateWorkerKeepsDepartureGuard(t *testing.T) {
+	worker := func(id uint64, fn string) *goroutineInfo {
+		return &goroutineInfo{
+			id:           id,
+			baseStatus:   "chan receive",
+			topLine:      "/app/" + fn + ".go:10",
+			frames:       []string{"main." + fn},
+			framePkgs:    []string{"main"},
+			frameLines:   []string{"/app/" + fn + ".go:10"},
+			createdByPkg: "main",
+			createdByFn:  "main.launch",
+		}
+	}
+	clone := func(m map[uint64]*goroutineInfo) map[uint64]*goroutineInfo {
+		out := make(map[uint64]*goroutineInfo, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	newHarness := func(t *testing.T) (func(string, map[uint64]*goroutineInfo, bool, map[string][]int), func(string, map[uint64]*goroutineInfo, map[uint64]*goroutineInfo), func() map[string]interface{}, func() map[string]interface{}) {
+		t.Helper()
+		stubCoverage(t, nil, nil)
+		t.Setenv(envEndWaitMS, "0")
+		var cur goroutineSnapshot
+		var ls map[string][]int
+		var last, bg map[string]interface{}
+		snapshotGoroutines = func() goroutineSnapshot { return cur }
+		snapshotLines = func() (map[string][]int, error) { return ls, nil }
+		publishCoverage = reportCoverage
+		sendRecord = func(b []byte) error {
+			var rec map[string]interface{}
+			if err := json.Unmarshal(b, &rec); err != nil {
+				return err
+			}
+			if rec["kind"] == "background" {
+				bg = rec
+			} else if rec["id"] != nil {
+				last = rec
+			}
+			return nil
+		}
+		if !strings.HasPrefix(runCommand(backgroundAsk+" guard"), "ACK") {
+			t.Fatal("BACKGROUND command failed")
+		}
+		step := func(cmd string, m map[uint64]*goroutineInfo, truncated bool, out map[string][]int) {
+			cur = goroutineSnapshot{all: m, truncated: truncated}
+			ls = out
+			if reply := runCommand(cmd); !strings.HasPrefix(reply, "ACK") {
+				t.Fatalf("%s returned %q", cmd, reply)
+			}
+		}
+		runTest := func(id string, s, e map[uint64]*goroutineInfo) {
+			step("START "+id, s, false, none())
+			step("END "+id, e, false, lines(appFile, 1))
+			if last["id"] != id {
+				t.Fatalf("missing record for %s", id)
+			}
+		}
+		return step, runTest, func() map[string]interface{} { return last }, func() map[string]interface{} { return bg }
+	}
+	fillWatches := func(t *testing.T, step func(string, map[uint64]*goroutineInfo, bool, map[string][]int), runTest func(string, map[uint64]*goroutineInfo, map[uint64]*goroutineInfo), midJob, queueIdle map[uint64]*goroutineInfo, count int) {
+		t.Helper()
+		step("START warm", clone(midJob), false, none())
+		for i := uint64(10); i < 10+uint64(count); i++ {
+			j := worker(i, "janitor")
+			queueIdle[i] = j
+			midJob[i] = j
+		}
+		step("END warm", clone(midJob), false, lines(appFile, 1))
+		runTest("warm2", clone(midJob), clone(midJob))
+		runTest("warm3", clone(midJob), clone(midJob))
+		if len(resumeWatches) != count {
+			t.Fatalf("expected %d active watches, got %d", count, len(resumeWatches))
+		}
+	}
+
+	for _, kind := range []string{"control", "watchReturn", "watchReturnPoll2", "cap511", "cap512", "hidden"} {
+		t.Run(kind, func(t *testing.T) {
+			step, runTest, last, bg := newHarness(t)
+			midJob := map[uint64]*goroutineInfo{7: worker(7, "job")}
+			queueIdle := map[uint64]*goroutineInfo{7: worker(7, "pop")}
+
+			switch kind {
+			case "watchReturn":
+				runTest("T0", midJob, queueIdle)
+				runTest("T1", queueIdle, queueIdle)
+				runTest("T2", queueIdle, queueIdle)
+				if _, ok := resumeWatches[7]; !ok {
+					t.Fatal("expected resumeWatch on goroutine 7 before T3")
+				}
+				runTest("T3", queueIdle, midJob)
+			case "watchReturnPoll2":
+				runTest("T0", midJob, queueIdle)
+				runTest("T1", queueIdle, queueIdle)
+				runTest("T2", queueIdle, queueIdle)
+				if _, ok := resumeWatches[7]; !ok {
+					t.Fatal("expected resumeWatch on goroutine 7 before T3")
+				}
+				busy := map[uint64]*goroutineInfo{7: worker(7, "handle")}
+				var seq []goroutineSnapshot
+				origSnap := snapshotGoroutines
+				snapshotGoroutines = func() goroutineSnapshot {
+					if len(seq) > 0 {
+						s := seq[0]
+						seq = seq[1:]
+						return s
+					}
+					return origSnap()
+				}
+				step("START T3", queueIdle, false, none())
+				t.Setenv(envEndWaitMS, "100")
+				seq = []goroutineSnapshot{
+					{all: busy},
+					{all: midJob},
+				}
+				step("END T3", midJob, false, lines(appFile, 1))
+				t.Setenv(envEndWaitMS, "0")
+				snapshotGoroutines = origSnap
+			case "cap511", "cap512":
+				runTest("T0", midJob, midJob)
+				n := maxResumeWatches
+				if kind == "cap511" {
+					n = maxResumeWatches - 1
+				}
+				fillWatches(t, step, runTest, midJob, queueIdle, n)
+				step("START T2", clone(queueIdle), false, none())
+				step("END T2", clone(midJob), false, lines(appFile, 1))
+				runTest("T3", clone(midJob), clone(midJob))
+			case "hidden":
+				runTest("T0", midJob, midJob)
+				step("START T2", queueIdle, false, none())
+				step("END T2", map[uint64]*goroutineInfo{}, true, lines(appFile, 1))
+				runTest("T3", midJob, midJob)
+			default: // control
+				runTest("T0", midJob, midJob)
+				step("START T2", queueIdle, false, none())
+				step("END T2", midJob, false, lines(appFile, 1))
+				runTest("T3", midJob, midJob)
+			}
+
+			step("START T4", clone(queueIdle), false, lines(workerFile, 9))
+			step("END T4", clone(queueIdle), false, lines(appFile, 2))
+			gapRec := bg()
+			if gapRec == nil || gapRec["afterCut"] != true || len(everGap[workerFile]) != 0 {
+				t.Fatalf("%s: late worker completion leaked as clean background: gap=%v everGap=%v T3=%v", kind, gapRec, everGap[workerFile], last())
+			}
+			if ls, _ := gapRec["executedLinesByFile"].(map[string]interface{}); len(ls) != 0 {
+				t.Fatalf("%s: expected empty executedLinesByFile on afterCut gap, got %v", kind, ls)
+			}
+		})
+	}
+
+	t.Run("cap512 promotes fallback watch when slot frees up", func(t *testing.T) {
+		step, runTest, last, bg := newHarness(t)
+		midJob := map[uint64]*goroutineInfo{7: worker(7, "job")}
+		queueIdle := map[uint64]*goroutineInfo{7: worker(7, "pop")}
+
+		runTest("T0", midJob, midJob)
+		fillWatches(t, step, runTest, midJob, queueIdle, maxResumeWatches)
+		step("START T2", clone(queueIdle), false, none())
+		step("END T2", clone(midJob), false, lines(appFile, 1))
+		if len(lingeringTails) != 1 {
+			t.Fatalf("expected bounded fallback lingeringTail at cap, got %d", len(lingeringTails))
+		}
+
+		// Free one watch slot (janitor 10 exits) while worker 7 stays at midJob.
+		delete(midJob, 10)
+		delete(queueIdle, 10)
+		runTest("T3", clone(midJob), clone(midJob))
+		if _, armed := resumeWatches[7]; !armed || !resumeWatches[7].markOnly {
+			t.Fatalf("expected fallback target for goroutine 7 to promote to markOnly watch, got %+v", resumeWatches[7])
+		}
+		if len(lingeringTails) != 0 {
+			t.Fatalf("expected lingeringTails cleared after promotion (T3=%v), got %d", last(), len(lingeringTails))
+		}
+		// Wait: janitor 10 fired T2's predecessor "warm" tail on T3, so run T4 parked cleanly.
+		runTest("T4", clone(midJob), clone(midJob))
+		if _, hasCont := last()["contaminated"]; hasCont {
+			t.Fatalf("expected T4 clean after watch promotion, got %v", last())
+		}
+		// Now departing midJob in gap T4->T5 must still mark gap afterCut:true.
+		step("START T5", clone(queueIdle), false, lines(workerFile, 9))
+		step("END T5", clone(queueIdle), false, lines(appFile, 2))
+		if gapRec := bg(); gapRec == nil || gapRec["afterCut"] != true || len(everGap[workerFile]) != 0 {
+			t.Fatalf("promoted watch failed to guard departure: gap=%v everGap=%v", gapRec, everGap[workerFile])
+		}
+	})
+
+	t.Run("cap512 clears fallback on return to non-app idle", func(t *testing.T) {
+		step, runTest, last, bg := newHarness(t)
+		midJob := map[uint64]*goroutineInfo{7: worker(7, "job")}
+		queueIdle := map[uint64]*goroutineInfo{7: worker(7, "pop")}
+		nonAppIdle := &goroutineInfo{
+			id:           7,
+			baseStatus:   "IO wait",
+			frames:       []string{"internal/poll.runtime_pollWait", "net/http.(*conn).readRequest", "net/http.(*conn).serve"},
+			framePkgs:    []string{"internal/poll", "net/http", "net/http"},
+			createdByPkg: "net/http",
+			createdByFn:  "net/http.(*Server).Serve",
+		}
+
+		runTest("T0", midJob, midJob)
+		fillWatches(t, step, runTest, midJob, queueIdle, maxResumeWatches)
+		step("START T2", clone(queueIdle), false, none())
+		step("END T2", clone(midJob), false, lines(appFile, 1))
+		if len(lingeringTails) != 1 {
+			t.Fatalf("expected fallback lingeringTail at cap, got %d", len(lingeringTails))
+		}
+
+		// Transition to proven non-app idle in gap T2->T3.
+		idleSnap := clone(midJob)
+		idleSnap[7] = nonAppIdle
+		step("START T3", idleSnap, false, lines(workerFile, 9))
+		step("END T3", idleSnap, false, lines(appFile, 1))
+		if gapRec := bg(); gapRec == nil || gapRec["afterCut"] != true || len(everGap[workerFile]) != 0 {
+			t.Fatalf("return to non-app idle leaked gap: gap=%v everGap=%v", gapRec, everGap[workerFile])
+		}
+		if len(lingeringTails) != 0 {
+			t.Fatalf("expected fallback cleared after return to non-app idle, got %d", len(lingeringTails))
+		}
+		runTest("T4", idleSnap, idleSnap)
+		if _, hasCont := last()["contaminated"]; hasCont {
+			t.Fatalf("expected T4 clean after non-app idle settlement, got %v", last())
+		}
+	})
+
+	t.Run("hidden non-drifted pre-existing worker is not falsely guarded", func(t *testing.T) {
+		step, runTest, last, _ := newHarness(t)
+		drifted := worker(7, "job")
+		clean := worker(8, "idle")
+		startT2 := map[uint64]*goroutineInfo{7: worker(7, "pop"), 8: clean}
+		runTest("T0", map[uint64]*goroutineInfo{7: drifted, 8: clean}, map[uint64]*goroutineInfo{7: drifted, 8: clean})
+		step("START T2", startT2, false, none())
+		step("END T2", map[uint64]*goroutineInfo{}, true, lines(appFile, 1))
+		runTest("T3", map[uint64]*goroutineInfo{7: drifted, 8: clean}, map[uint64]*goroutineInfo{7: drifted, 8: clean})
+		if _, armed := resumeWatches[7]; !armed {
+			t.Fatalf("expected drifted hidden goroutine 7 guarded, got watches=%v", resumeWatches)
+		}
+		if _, armed := resumeWatches[8]; armed {
+			t.Fatalf("non-drifted hidden goroutine 8 must not be armed on resumeWatches: %+v", resumeWatches[8])
+		}
+		if len(lingeringTails) != 0 {
+			t.Fatalf("unexpected lingeringTails after T3=%v: %d", last(), len(lingeringTails))
+		}
+	})
+
+	t.Run("clean return to non-app idle arms no markOnly watch and does not leak taint", func(t *testing.T) {
+		step, runTest, last, _ := newHarness(t)
+		httpIdle := &goroutineInfo{
+			id:           9,
+			baseStatus:   "IO wait",
+			frames:       []string{"internal/poll.runtime_pollWait", "net/http.(*conn).readRequest", "net/http.(*conn).serve"},
+			framePkgs:    []string{"internal/poll", "net/http", "net/http"},
+			createdByPkg: "net/http",
+			createdByFn:  "net/http.(*Server).Serve",
+		}
+		httpBusy := &goroutineInfo{
+			id:           9,
+			baseStatus:   "chan receive",
+			frames:       []string{"main.handle", "net/http.serverHandler.ServeHTTP", "net/http.(*conn).serve"},
+			framePkgs:    []string{"main", "net/http", "net/http"},
+			createdByPkg: "net/http",
+			createdByFn:  "net/http.(*Server).Serve",
+		}
+		runTest("T0", map[uint64]*goroutineInfo{9: httpIdle}, map[uint64]*goroutineInfo{9: httpIdle})
+		step("START T1", map[uint64]*goroutineInfo{9: httpBusy}, false, none())
+		step("END T1", map[uint64]*goroutineInfo{9: httpIdle}, false, lines(appFile, 1))
+		if _, armed := resumeWatches[9]; armed {
+			t.Fatalf("non-app idle return must not arm markOnly watch: %+v", resumeWatches[9])
+		}
+		runTest("T2", map[uint64]*goroutineInfo{9: httpIdle}, map[uint64]*goroutineInfo{9: httpIdle})
+		runTest("T3", map[uint64]*goroutineInfo{9: httpIdle}, map[uint64]*goroutineInfo{9: httpIdle})
+		if _, hasCont := last()["contaminated"]; hasCont {
+			t.Fatalf("T3 unexpectedly contaminated after non-app idle return: %v", last())
+		}
+		if _, hasCut := last()["windowCut"]; hasCut {
+			t.Fatalf("T3 unexpectedly windowCut after non-app idle return: %v", last())
+		}
+	})
+}

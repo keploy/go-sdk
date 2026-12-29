@@ -97,6 +97,12 @@ type lingeringTarget struct {
 	gid      uint64
 	mustExit bool
 	idleSig  goroutineSig
+	// markOnly guards an active suspect signature inside lingeringTails when
+	// resumeWatches is at maxResumeWatches: it keeps gaps afterCut while
+	// parked at idleSig, promotes to a markOnly resumeWatch once a watch slot
+	// frees up, and fires once on exit, non-app idle, signature departure, or
+	// child spawn.
+	markOnly bool
 }
 
 // lingeringTail tracks one test whose END was cut with lingering goroutines.
@@ -115,6 +121,19 @@ type lingeringTail struct {
 type truncatedCutWindow struct {
 	testID    string
 	startGids map[uint64]struct{}
+	// hiddenDrifted holds pre-existing goroutines observed drifted at START
+	// (mapped to their recorded idleSig) that were absent from a truncated
+	// snapshot, so exit could not be distinguished from stack truncation.
+	hiddenDrifted map[uint64]goroutineSig
+}
+
+// firedWatchOrig carries the metadata needed to guard a non-mustExit watched
+// goroutine that wakes mid-window and returns to its original active signature
+// on a later END_WAIT poll.
+type firedWatchOrig struct {
+	testID              string
+	idleSig             goroutineSig
+	preExistingChildren map[uint64]struct{}
 }
 
 // quiescentStreak tracks consecutive START snapshots in which a lingering
@@ -896,7 +915,7 @@ func goroutineStateSig(g *goroutineInfo, selfID uint64, covered map[string]bool,
 // activeIdle[gid] is updated alongside lastQuiescentSigs[gid] so neither END
 // nor an unclosed START->START check treats the return to original idle as a
 // new tail. Called with controlMu held.
-func checkResumeWatches(snap goroutineSnapshot, activeIdle map[uint64]startBaseline, covered map[string]bool, ignore []string) ([]string, map[uint64]goroutineSig, map[uint64]struct{}) {
+func checkResumeWatches(snap goroutineSnapshot, activeIdle map[uint64]startBaseline, covered map[string]bool, ignore []string) ([]string, map[uint64]firedWatchOrig, map[uint64]struct{}) {
 	if len(resumeWatches) == 0 {
 		return nil, nil, nil
 	}
@@ -928,7 +947,7 @@ func checkResumeWatches(snap goroutineSnapshot, activeIdle map[uint64]startBasel
 	}
 
 	var triggered []string
-	var firedOrigIdle map[uint64]goroutineSig
+	var firedOrigIdle map[uint64]firedWatchOrig
 	var reattached map[uint64]struct{}
 	adoptDirectChildren := func(testID string, children []lingeringTarget) {
 		if len(children) > 1 {
@@ -979,32 +998,42 @@ func checkResumeWatches(snap goroutineSnapshot, activeIdle map[uint64]startBasel
 				}
 				continue
 			}
-			if !rw.target.mustExit {
-				if firedOrigIdle == nil {
-					firedOrigIdle = make(map[uint64]goroutineSig)
-				}
-				firedOrigIdle[gid] = rw.target.idleSig
-			}
-			if !curSig.active || curSig == rw.target.idleSig {
+			if !curSig.active || (curSig == rw.target.idleSig && isQuiescentStatus(g.baseStatus)) {
 				// Restore lastQuiescentSigs (and the open window's baseline, if
 				// any) when the goroutine returned directly to its original
 				// idle state so neither snapshotStartBaseline nor an unclosed
 				// START->START or END check treats the return to idle as a new
-				// cut/tail.
+				// cut/tail. For active returns, keep a one-time markOnly guard
+				// because an active initial signature may have been mid-job.
 				lastQuiescentSigs[gid] = curSig
 				if activeIdle != nil {
 					activeIdle[gid] = startBaseline{idle: curSig}
 				}
+				if spawnedChild {
+					adoptDirectChildren(rw.testID, children)
+				}
+				if curSig.active {
+					installMarkOnlyWatch(rw.testID, gid, rw.target.idleSig, curSig, rw.preExistingChildren)
+				}
+				continue
+			}
+			if !rw.target.mustExit {
+				if firedOrigIdle == nil {
+					firedOrigIdle = make(map[uint64]firedWatchOrig)
+				}
+				firedOrigIdle[gid] = firedWatchOrig{
+					testID:              rw.testID,
+					idleSig:             rw.target.idleSig,
+					preExistingChildren: rw.preExistingChildren,
+				}
 			}
 			// Re-attach using the watch's preserved preExistingChildren (never
 			// re-capturing snap's live children, which include post-wake work!).
-			if (curSig.active && curSig != rw.target.idleSig) || spawnedChild {
-				addLingeringTail(rw.testID, []lingeringTarget{rw.target}, rw.preExistingChildren)
-				if reattached == nil {
-					reattached = make(map[uint64]struct{})
-				}
-				reattached[gid] = struct{}{}
+			addLingeringTail(rw.testID, []lingeringTarget{rw.target}, rw.preExistingChildren)
+			if reattached == nil {
+				reattached = make(map[uint64]struct{})
 			}
+			reattached[gid] = struct{}{}
 		}
 	}
 	if len(triggered) > 1 {
@@ -1176,6 +1205,68 @@ type activeTestGoroutine struct {
 	nameOverride string
 }
 
+// liveChildrenOf returns live non-SDK goroutine IDs in snap whose parent is
+// gid, optionally restricted to IDs present in restrict.
+func liveChildrenOf(snap goroutineSnapshot, gid uint64, restrict map[uint64]struct{}) map[uint64]struct{} {
+	var preserved map[uint64]struct{}
+	for cid, cg := range snap.all {
+		if cg.createdByGoid != gid || isSDKGoroutine(cg, snap.selfID) {
+			continue
+		}
+		if restrict != nil {
+			if _, ok := restrict[cid]; !ok {
+				continue
+			}
+		}
+		if preserved == nil {
+			preserved = make(map[uint64]struct{})
+		}
+		preserved[cid] = struct{}{}
+	}
+	return preserved
+}
+
+// installMarkOnlyWatch installs a one-time markOnly resumeWatch on watchSig.
+// When resumeWatches is already at maxResumeWatches, it falls back to a
+// bounded markOnly lingeringTarget (upgrading any existing non-mustExit target
+// for gid in place) so departure protection is not silently dropped. Called
+// with controlMu held.
+func installMarkOnlyWatch(testID string, gid uint64, idleSig, watchSig goroutineSig, preExisting map[uint64]struct{}) {
+	if !watchSig.active {
+		return
+	}
+	if _, exists := resumeWatches[gid]; exists {
+		return
+	}
+	if len(resumeWatches) >= maxResumeWatches {
+		if !saidWatchCap {
+			saidWatchCap = true
+			log.Printf("[keploy coverage] active resume watches reached cap (%d); falling back to bounded lingering tail for goroutine %d (test %s)",
+				maxResumeWatches, gid, testID)
+		}
+		for _, lt := range lingeringTails {
+			for i := range lt.targets {
+				if lt.targets[i].gid == gid {
+					if !lt.targets[i].mustExit {
+						lt.targets[i].markOnly = true
+						lt.targets[i].idleSig = watchSig
+					}
+					return
+				}
+			}
+		}
+		addLingeringTail(testID, []lingeringTarget{{gid: gid, mustExit: false, idleSig: watchSig, markOnly: true}}, preExisting)
+		return
+	}
+	resumeWatches[gid] = resumeWatch{
+		testID:              testID,
+		target:              lingeringTarget{gid: gid, mustExit: false, idleSig: idleSig},
+		watchSig:            watchSig,
+		preExistingChildren: preExisting,
+		markOnly:            true,
+	}
+}
+
 // armMarkOnlyWatch installs a one-time markOnly resumeWatch for a drifted
 // goroutine that ended back at its active recorded idle signature, honoring
 // maxResumeWatches and preserving pre-existing children. Called with controlMu
@@ -1184,33 +1275,7 @@ func armMarkOnlyWatch(testID string, ag activeTestGoroutine, snap goroutineSnaps
 	if !ag.markWatchSig.active || ag.info == nil {
 		return
 	}
-	if _, exists := resumeWatches[ag.info.id]; exists {
-		return
-	}
-	if len(resumeWatches) >= maxResumeWatches {
-		if !saidWatchCap {
-			saidWatchCap = true
-			log.Printf("[keploy coverage] active resume watches reached cap (%d); skipping one-time guard for goroutine %d (test %s)",
-				maxResumeWatches, ag.info.id, testID)
-		}
-		return
-	}
-	var preserved map[uint64]struct{}
-	for cid, cg := range snap.all {
-		if cg.createdByGoid == ag.info.id && !isSDKGoroutine(cg, snap.selfID) {
-			if preserved == nil {
-				preserved = make(map[uint64]struct{})
-			}
-			preserved[cid] = struct{}{}
-		}
-	}
-	resumeWatches[ag.info.id] = resumeWatch{
-		testID:              testID,
-		target:              lingeringTarget{gid: ag.info.id, mustExit: false, idleSig: ag.idleSig},
-		watchSig:            ag.markWatchSig,
-		preExistingChildren: preserved,
-		markOnly:            true,
-	}
+	installMarkOnlyWatch(testID, ag.info.id, ag.idleSig, ag.markWatchSig, liveChildrenOf(snap, ag.info.id, nil))
 }
 
 // hasWaitableActive reports whether any entry in gs is still running/parked
@@ -1591,10 +1656,38 @@ func buildTruncatedStartUnion(snap goroutineSnapshot) map[uint64]struct{} {
 	return union
 }
 
+// collectHiddenDrifted returns drifted pre-existing goroutines from startIdle
+// that are absent from a truncated snapshot and not already tracked in
+// lingeringTails, so resolveTruncatedCutWindows can restore their guard once
+// a complete snapshot observes them again.
+func collectHiddenDrifted(startIdle map[uint64]startBaseline, snap goroutineSnapshot, alreadyLingering map[uint64]struct{}) map[uint64]goroutineSig {
+	if !snap.truncated || len(startIdle) == 0 {
+		return nil
+	}
+	var hidden map[uint64]goroutineSig
+	for id, base := range startIdle {
+		if !base.drifted {
+			continue
+		}
+		if _, busy := alreadyLingering[id]; busy {
+			continue
+		}
+		if _, alive := snap.all[id]; alive {
+			continue
+		}
+		if hidden == nil {
+			hidden = make(map[uint64]goroutineSig)
+		}
+		hidden[id] = base.idle
+	}
+	return hidden
+}
+
 // resolveTruncatedCutWindows resolves any prior truncated END/START snapshots
 // once a complete (non-truncated) snapshot is observed, adopting any still-alive
-// app goroutines that were not present at the truncated test's baseline.
-// Called with controlMu held.
+// app goroutines that were not present at the truncated test's baseline and
+// restoring guards for drifted pre-existing goroutines that were hidden by
+// truncation. Called with controlMu held.
 func resolveTruncatedCutWindows(snap goroutineSnapshot, covered map[string]bool, ignore []string) {
 	if snap.truncated || len(pendingTruncatedCuts) == 0 {
 		return
@@ -1616,6 +1709,38 @@ func resolveTruncatedCutWindows(snap goroutineSnapshot, covered map[string]bool,
 			})
 			names = append(names, describeAppGoroutine(g, covered))
 		}
+		if len(tc.hiddenDrifted) > 0 {
+			alreadyLingering := lingeringGidSet()
+			hiddenIDs := make([]uint64, 0, len(tc.hiddenDrifted))
+			for id := range tc.hiddenDrifted {
+				hiddenIDs = append(hiddenIDs, id)
+			}
+			sort.Slice(hiddenIDs, func(i, j int) bool { return hiddenIDs[i] < hiddenIDs[j] })
+			for _, id := range hiddenIDs {
+				if _, busy := alreadyLingering[id]; busy {
+					continue
+				}
+				g, alive := snap.all[id]
+				if !alive || matchesIgnorePatterns(g, ignore) {
+					continue
+				}
+				curSig := goroutineStateSig(g, snap.selfID, covered, ignore)
+				if !curSig.active {
+					continue
+				}
+				idleSig := tc.hiddenDrifted[id]
+				if curSig == idleSig && isQuiescentStatus(g.baseStatus) {
+					installMarkOnlyWatch(tc.testID, id, idleSig, curSig, liveChildrenOf(snap, id, tc.startGids))
+					continue
+				}
+				targets = append(targets, lingeringTarget{
+					gid:      id,
+					mustExit: false,
+					idleSig:  idleSig,
+				})
+				names = append(names, describeAppGoroutine(g, covered))
+			}
+		}
 		if len(targets) > 0 {
 			addLingeringTail(tc.testID, targets, capturePreExistingChildren(snap, targets, tc.startGids))
 			sort.Strings(names)
@@ -1635,13 +1760,15 @@ func resolveTruncatedCutWindows(snap goroutineSnapshot, covered map[string]bool,
 //     clears as soon as it stops executing app frames).
 //
 // Runs to a fixed point for multi-hop child chains (G1 -> G2 -> G3) spawned
-// between snapshots, and logs any newly adopted function names once.
+// between snapshots, and logs any newly adopted function names once. Returns
+// newly adopted child IDs and parent IDs that spawned them.
 // Called with controlMu held.
-func adoptLingeringChildren(snap goroutineSnapshot, covered map[string]bool, ignore []string) map[uint64]struct{} {
+func adoptLingeringChildren(snap goroutineSnapshot, covered map[string]bool, ignore []string) (map[uint64]struct{}, map[uint64]struct{}) {
 	if len(lingeringTails) == 0 {
-		return nil
+		return nil, nil
 	}
 	var newlyAdopted map[uint64]struct{}
+	var parentsWithNewChildren map[uint64]struct{}
 	ownerByGid := make(map[uint64]*lingeringTail)
 	for _, lt := range lingeringTails {
 		for _, t := range lt.targets {
@@ -1675,8 +1802,10 @@ func adoptLingeringChildren(snap goroutineSnapshot, covered map[string]bool, ign
 			ownerByGid[id] = parentTail
 			if newlyAdopted == nil {
 				newlyAdopted = make(map[uint64]struct{})
+				parentsWithNewChildren = make(map[uint64]struct{})
 			}
 			newlyAdopted[id] = struct{}{}
+			parentsWithNewChildren[g.createdByGoid] = struct{}{}
 			logLingeringOnce(parentTail.testID, []string{describeAppGoroutine(g, covered)})
 			adopted = true
 		}
@@ -1684,7 +1813,7 @@ func adoptLingeringChildren(snap goroutineSnapshot, covered map[string]bool, ign
 			break
 		}
 	}
-	return newlyAdopted
+	return newlyAdopted, parentsWithNewChildren
 }
 
 // isHTTPHandlerGoroutine reports whether g is a stdlib/x/net HTTP server or
@@ -1749,12 +1878,13 @@ func resetBrokenLingeringStreaks(snap goroutineSnapshot, covered map[string]bool
 }
 
 // checkEndWatchesAndStreaks checks armed resumeWatches, tracks original idle
-// signatures of fired non-mustExit watches (updating testStartIdle and
-// lastQuiescentSigs whenever a watched goroutine returns to its original idle
-// either directly or on a later END_WAIT poll), and resets broken
-// lingeringStreaks against a single non-truncated END snapshot. Called with
-// controlMu held BEFORE findActiveTestGoroutinesWithLingering on each poll.
-func checkEndWatchesAndStreaks(snap goroutineSnapshot, testContaminated []string, testStartIdle map[uint64]startBaseline, watchOrigIdle *map[uint64]goroutineSig, covered map[string]bool, ignore []string) []string {
+// signatures of fired non-mustExit watches (updating testStartIdle,
+// lastQuiescentSigs, and re-arming a markOnly watch whenever a watched
+// goroutine returns to its original active signature on a later END_WAIT
+// poll), and resets broken lingeringStreaks against a single non-truncated END
+// snapshot. Called with controlMu held BEFORE
+// findActiveTestGoroutinesWithLingering on each poll.
+func checkEndWatchesAndStreaks(snap goroutineSnapshot, testContaminated []string, testStartIdle map[uint64]startBaseline, watchOrigIdle *map[uint64]firedWatchOrig, covered map[string]bool, ignore []string) []string {
 	triggered, firedOrig, _ := checkResumeWatches(snap, testStartIdle, covered, ignore)
 	if len(triggered) > 0 {
 		seen := make(map[string]struct{}, len(testContaminated)+len(triggered))
@@ -1775,23 +1905,26 @@ func checkEndWatchesAndStreaks(snap goroutineSnapshot, testContaminated []string
 			testContaminated = mergeContaminated(testContaminated, addMarks)
 		}
 	}
-	for gid, origIdle := range firedOrig {
+	for gid, orig := range firedOrig {
 		if *watchOrigIdle == nil {
-			*watchOrigIdle = make(map[uint64]goroutineSig)
+			*watchOrigIdle = make(map[uint64]firedWatchOrig)
 		}
-		(*watchOrigIdle)[gid] = origIdle
+		(*watchOrigIdle)[gid] = orig
 	}
-	for gid, origIdle := range *watchOrigIdle {
+	for gid, orig := range *watchOrigIdle {
 		g, alive := snap.all[gid]
 		if !alive {
 			delete(*watchOrigIdle, gid)
 			continue
 		}
 		curSig := goroutineStateSig(g, snap.selfID, covered, ignore)
-		if !curSig.active || curSig == origIdle {
+		if !curSig.active || (curSig == orig.idleSig && isQuiescentStatus(g.baseStatus)) {
 			lastQuiescentSigs[gid] = curSig
 			if testStartIdle != nil {
 				testStartIdle[gid] = startBaseline{idle: curSig}
+			}
+			if curSig.active {
+				installMarkOnlyWatch(orig.testID, gid, orig.idleSig, curSig, orig.preExistingChildren)
 			}
 			delete(*watchOrigIdle, gid)
 		}
@@ -1803,26 +1936,33 @@ func checkEndWatchesAndStreaks(snap goroutineSnapshot, testContaminated []string
 // pruneLingeringTails adopts eligible live children of lingering goroutines
 // first, then removes targets whose goroutines have exited, match an ignore
 // pattern, or (for non-mustExit targets) stopped running app frames or
-// returned to their quiescent START idle state. Eligible targets that remain
-// parked at the exact same quiescent signature across consecutive windows
-// (START -> END -> START, after their birth test was cut and the next test was
-// tainted tail:<testID>) move onto a one-time resumeWatch (bounded by
-// maxResumeWatches) rather than staying permanently tainted or being trusted
-// silently. Targets in skipStreak (e.g. freshly re-attached from a fired
-// resumeWatch on this same START) skip the current START streak increment so
-// they still undergo two full windows of observation before settling. Called
-// with controlMu held.
-func pruneLingeringTails(snap goroutineSnapshot, skipStreak map[uint64]struct{}, covered map[string]bool, ignore []string, onStart bool) {
+// returned to their quiescent START idle state. markOnly fallback targets
+// (created when resumeWatches is at maxResumeWatches) promote onto
+// resumeWatches once a slot frees up and fire once (returning their test IDs)
+// on exit, non-app idle, signature departure, or child spawn. Eligible
+// regular targets that remain parked at the exact same quiescent signature
+// across consecutive windows (START -> END -> START, after their birth test
+// was cut and the next test was tainted tail:<testID>) move onto a one-time
+// resumeWatch (bounded by maxResumeWatches) rather than staying permanently
+// tainted or being trusted silently. Targets in skipStreak (e.g. freshly
+// re-attached from a fired resumeWatch on this same START) skip the current
+// START streak increment so they still undergo two full windows of
+// observation before settling. Called with controlMu held.
+func pruneLingeringTails(snap goroutineSnapshot, skipStreak map[uint64]struct{}, covered map[string]bool, ignore []string, onStart bool) []string {
 	if len(lingeringTails) == 0 {
-		return
+		return nil
 	}
-	newlyAdopted := adoptLingeringChildren(snap, covered, ignore)
+	newlyAdopted, parentsWithNewChildren := adoptLingeringChildren(snap, covered, ignore)
+	var fired []string
 	w := 0
 	for _, lt := range lingeringTails {
 		tw := 0
 		for _, t := range lt.targets {
 			g, alive := snap.all[t.gid]
 			if !alive {
+				if t.markOnly {
+					fired = append(fired, lt.testID)
+				}
 				delete(lingeringStreaks, t.gid)
 				continue
 			}
@@ -1831,6 +1971,42 @@ func pruneLingeringTails(snap goroutineSnapshot, skipStreak map[uint64]struct{},
 				continue
 			}
 			curSig := goroutineStateSig(g, snap.selfID, covered, ignore)
+			if t.markOnly {
+				_, spawned := parentsWithNewChildren[t.gid]
+				if !curSig.active || curSig != t.idleSig || spawned {
+					fired = append(fired, lt.testID)
+					if !onStart && curSig.active && curSig != t.idleSig {
+						prevWindowCutTestID = lt.testID
+					}
+					delete(lingeringStreaks, t.gid)
+					continue
+				}
+				if len(resumeWatches) < maxResumeWatches && isQuiescentStatus(g.baseStatus) {
+					if _, watched := resumeWatches[t.gid]; !watched {
+						var preserved map[uint64]struct{}
+						for cid := range lt.preExistingChildren {
+							if cg := snap.all[cid]; cg != nil && cg.createdByGoid == t.gid && !isSDKGoroutine(cg, snap.selfID) {
+								if preserved == nil {
+									preserved = make(map[uint64]struct{})
+								}
+								preserved[cid] = struct{}{}
+							}
+						}
+						resumeWatches[t.gid] = resumeWatch{
+							testID:              lt.testID,
+							target:              lingeringTarget{gid: t.gid, mustExit: false, idleSig: t.idleSig},
+							watchSig:            t.idleSig,
+							preExistingChildren: preserved,
+							markOnly:            true,
+						}
+					}
+					delete(lingeringStreaks, t.gid)
+					continue
+				}
+				lt.targets[tw] = t
+				tw++
+				continue
+			}
 			if !t.mustExit && (!curSig.active || curSig == t.idleSig) {
 				delete(lingeringStreaks, t.gid)
 				if curSig == t.idleSig {
@@ -1907,6 +2083,10 @@ func pruneLingeringTails(snap goroutineSnapshot, skipStreak map[uint64]struct{},
 		lingeringTails[i] = nil
 	}
 	lingeringTails = lingeringTails[:w]
+	if len(fired) > 1 {
+		sort.Strings(fired)
+	}
+	return fired
 }
 
 // collectStartContamination computes the contamination markers for a newly
@@ -1945,7 +2125,9 @@ func collectStartContamination(unclosedID string, snap goroutineSnapshot, haveSn
 	}
 	if haveSnap && !snap.truncated {
 		resolveTruncatedCutWindows(snap, covered, ignore)
-		pruneLingeringTails(snap, skipStreak, covered, ignore, true)
+		for _, tid := range pruneLingeringTails(snap, skipStreak, covered, ignore, true) {
+			add("tail:" + tid)
+		}
 	}
 	for _, tc := range pendingTruncatedCuts {
 		add("tail:" + tc.testID)
