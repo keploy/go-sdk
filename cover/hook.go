@@ -469,8 +469,9 @@ func runTestCommand(command string) string {
 					base = buildTruncatedStartUnion(curSnap)
 				}
 				pendingTruncatedCuts = append(pendingTruncatedCuts, truncatedCutWindow{
-					testID:    unclosedID,
-					startGids: base,
+					testID:        unclosedID,
+					startGids:     base,
+					hiddenDrifted: collectHiddenDrifted(startIdleStates, curSnap, lingeringGidSet()),
 				})
 				if len(pendingTruncatedCuts) > maxLingeringTails {
 					pendingTruncatedCuts = pendingTruncatedCuts[len(pendingTruncatedCuts)-maxLingeringTails:]
@@ -586,7 +587,7 @@ func runTestCommand(command string) string {
 			} else {
 				waitDur := endWaitDuration()
 				preEndLingering := lingeringGidSet()
-				var watchOrigIdle map[uint64]goroutineSig
+				var watchOrigIdle map[uint64]firedWatchOrig
 				snap := snapshotGoroutines()
 				if !snap.truncated {
 					testContaminated = checkEndWatchesAndStreaks(snap, testContaminated, testStartIdle, &watchOrigIdle, covered, ignore)
@@ -632,7 +633,25 @@ func runTestCommand(command string) string {
 				// END snapshot above).
 				if !snap.truncated {
 					resolveTruncatedCutWindows(snap, covered, ignore)
-					pruneLingeringTails(snap, nil, covered, ignore, false)
+					if firedMark := pruneLingeringTails(snap, nil, covered, ignore, false); len(firedMark) > 0 {
+						seen := make(map[string]struct{}, len(testContaminated)+len(firedMark))
+						for _, m := range testContaminated {
+							if !strings.HasPrefix(m, "+") {
+								seen[m] = struct{}{}
+							}
+						}
+						var addMarks []string
+						for _, tid := range firedMark {
+							mark := "tail:" + tid
+							if _, dup := seen[mark]; !dup {
+								seen[mark] = struct{}{}
+								addMarks = append(addMarks, mark)
+							}
+						}
+						if len(addMarks) > 0 {
+							testContaminated = mergeContaminated(testContaminated, addMarks)
+						}
+					}
 					recordCompleteEndSnapshot(snap, covered, ignore)
 				}
 				if snap.truncated {
@@ -650,8 +669,9 @@ func runTestCommand(command string) string {
 						addLingeringTail(id, targets, capturePreExistingChildren(snap, targets, testStartGids))
 					}
 					pendingTruncatedCuts = append(pendingTruncatedCuts, truncatedCutWindow{
-						testID:    id,
-						startGids: testStartGids,
+						testID:        id,
+						startGids:     testStartGids,
+						hiddenDrifted: collectHiddenDrifted(testStartIdle, snap, preEndLingering),
 					})
 					if len(pendingTruncatedCuts) > maxLingeringTails {
 						pendingTruncatedCuts = pendingTruncatedCuts[len(pendingTruncatedCuts)-maxLingeringTails:]

@@ -2983,3 +2983,149 @@ func TestRealGoApp_GapBornAndEndSeenCarryOverFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestRealGoApp_WatchReturnToInitialMidJobGuardsGap(t *testing.T) {
+	const appSrc = `package main
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+)
+
+var (
+	jobs    = make(chan struct{}, 1)
+	entered = make(chan struct{}, 1)
+	gate    = make(chan struct{}, 1)
+	done    = make(chan struct{}, 1)
+	inPop   = make(chan struct{}, 1)
+)
+
+func finish() {
+	done <- struct{}{}
+}
+
+func job() {
+	entered <- struct{}{}
+	<-gate
+	finish()
+}
+
+func pop() {
+	inPop <- struct{}{}
+	<-jobs
+}
+
+func worker() {
+	for {
+		pop()
+		job()
+	}
+}
+
+func main() {
+	go worker()
+	<-inPop
+	jobs <- struct{}{}
+	<-entered
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/plain", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "ok")
+	})
+	mux.HandleFunc("/release-to-pop", func(w http.ResponseWriter, r *http.Request) {
+		gate <- struct{}{}
+		<-done
+		<-inPop
+		_, _ = fmt.Fprint(w, "pop")
+	})
+	mux.HandleFunc("/start-job", func(w http.ResponseWriter, r *http.Request) {
+		jobs <- struct{}{}
+		<-entered
+		_, _ = fmt.Fprint(w, "job")
+	})
+	mux.HandleFunc("/finish", func(w http.ResponseWriter, r *http.Request) {
+		gate <- struct{}{}
+		<-done
+		<-inPop
+		_, _ = fmt.Fprint(w, "done")
+	})
+	fmt.Println(ln.Addr().String())
+	if err := http.Serve(ln, mux); err != nil {
+		panic(err)
+	}
+}
+`
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"go.mod":  "module example.org/watchreturn\n\ngo 1.21\n",
+		"main.go": appSrc,
+	})
+	k := newKeploySide(t)
+	hook := hookCopy(t, k.sock, k.data)
+	bin, _ := stage(t, hook, root, nil)
+	a := startWithEnv(t, bin, "KEPLOY_GO_END_WAIT_MS=0")
+
+	if got := send(t, k.sock, backgroundAsk+" wr"); got != replyTaken {
+		t.Fatalf("BACKGROUND: %q", got)
+	}
+	step := func(id string, path string) map[string]any {
+		if got := send(t, k.sock, "START "+id); got != replyStartAskedBy("wr") {
+			t.Fatalf("START %s: %q", id, got)
+		}
+		getOK(t, a, path)
+		if got := send(t, k.sock, "END "+id); got != replyTaken {
+			t.Fatalf("END %s: %q", id, got)
+		}
+		return readNextRecord(t, k, a)
+	}
+
+	// set/0: starts with worker in main.job, finishes into main.pop (windowCut).
+	rec0 := step("set/0", "/release-to-pop")
+	if rec0["windowCut"] != true {
+		t.Fatalf("set/0 windowCut = %v, want true (rec=%v)", rec0["windowCut"], rec0)
+	}
+	// set/1 (streak 1) and set/2 (streak 2 -> arms resumeWatch on main.pop).
+	step("set/1", "/plain")
+	rec2 := step("set/2", "/plain")
+	if _, hasCont := rec2["contaminated"]; hasCont {
+		t.Fatalf("set/2 should be clean once watch armed, got %v", rec2)
+	}
+	// set/3: starts a new job parked at main.job (matches ambiguous initial sig).
+	step("set/3", "/start-job")
+	// Gap set/3 -> set/4: release gate so finish() executes in the gap.
+	getOK(t, a, "/finish")
+	time.Sleep(25 * time.Millisecond)
+
+	if got := send(t, k.sock, "START set/4"); got != replyStartAskedBy("wr") {
+		t.Fatalf("START set/4: %q", got)
+	}
+	getOK(t, a, "/plain")
+	if got := send(t, k.sock, "END set/4"); got != replyTaken {
+		t.Fatalf("END set/4: %q", got)
+	}
+	var bg map[string]any
+	for i := 0; i < 4; i++ {
+		rec := readNextRecord(t, k, a)
+		if rec["kind"] == "background" && rec["after"] == "set/3" && rec["before"] == "set/4" {
+			bg = rec
+			break
+		}
+		if rec["id"] == "set/4" {
+			break
+		}
+	}
+	if bg == nil {
+		t.Fatal("missing background record for gap set/3 -> set/4")
+	}
+	if bg["afterCut"] != true {
+		t.Fatalf("finish() leaked into non-afterCut background before set/4: %v", bg)
+	}
+	if ls, _ := bg["executedLinesByFile"].(map[string]any); len(ls) != 0 {
+		t.Fatalf("expected empty executedLinesByFile on afterCut background, got %v", bg)
+	}
+}
