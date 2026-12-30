@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -153,16 +154,48 @@ func init() {
 	}
 }
 
+// controlProbeTimeout bounds the liveness dial used to verify a socket left
+// behind on EADDRINUSE is stale before unlinking it.
+const controlProbeTimeout = 200 * time.Millisecond
+
 // startControlServer binds the Unix socket at path and serves Keploy's commands.
-// Leave stale sockets in place too: another process could bind between a
-// liveness check and an unlink.
+// On EADDRINUSE, it removes path only when it is a Unix domain socket whose
+// probe dial fails with ECONNREFUSED, then retries binding once. Regular
+// files, symlinks, directories, and live listeners are left untouched.
 func startControlServer(path string) (net.Listener, error) {
 	ln, err := net.Listen("unix", path)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		if removeErr, ok := removeStaleControlSocket(path); ok {
+			if removeErr != nil {
+				return nil, fmt.Errorf("remove stale control socket %s: %w", path, removeErr)
+			}
+			ln, err = net.Listen("unix", path)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	go serveControl(ln)
 	return ln, nil
+}
+
+// removeStaleControlSocket removes path only if it is a Unix domain socket
+// refusing connections with ECONNREFUSED. ok reports whether path was a
+// verified stale socket and removal was attempted.
+func removeStaleControlSocket(path string) (err error, ok bool) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return nil, false
+	}
+	conn, err := net.DialTimeout("unix", path, controlProbeTimeout)
+	if err == nil {
+		_ = conn.Close()
+		return nil, false
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return nil, false
+	}
+	return os.Remove(path), true
 }
 
 // commandReadTimeout bounds how long a connection may take to send its

@@ -160,6 +160,7 @@ func TestControlServerPreservesOccupiedPaths(t *testing.T) {
 		}
 	})
 	t.Run("stale socket", func(t *testing.T) {
+		stubCoverage(t, nil, nil)
 		path := filepath.Join(shortTempDir(t), "stale.sock")
 		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 		if err != nil {
@@ -169,7 +170,17 @@ func TestControlServerPreservesOccupiedPaths(t *testing.T) {
 		if err := ln.Close(); err != nil {
 			t.Fatal(err)
 		}
-		requireBindConflict(t, path)
+		rebound, err := startControlServer(path)
+		if err != nil {
+			t.Fatalf("startControlServer on stale socket = %v, want nil", err)
+		}
+		t.Cleanup(func() { _ = rebound.Close() })
+		if got := send(t, path, "START set/stale"); got != replyStartUnasked {
+			t.Fatalf("START replied %q, want %q", got, replyStartUnasked)
+		}
+		if got := send(t, path, "END set/stale"); got != replyTaken {
+			t.Fatalf("END replied %q, want %q", got, replyTaken)
+		}
 	})
 	t.Run("live listener", func(t *testing.T) {
 		stubCoverage(t, nil, nil)
