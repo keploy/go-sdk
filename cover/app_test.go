@@ -986,3 +986,36 @@ func TestTheBuildStageMeetsAnAppThatLinksTheSDK(t *testing.T) {
 		}
 	})
 }
+
+// TestRestartAfterKillRecoversStaleControlSocket pins that killing an
+// instrumented app (which leaves its Unix control socket on disk) does not
+// stop the next run on the same path from recovering the stale socket,
+// binding cleanly, and measuring coverage.
+func TestRestartAfterKillRecoversStaleControlSocket(t *testing.T) {
+	k := newKeploySide(t)
+	hook := hookCopy(t, k.sock, k.data)
+	mod := appModuleDir(t)
+	bin := buildByHand(t, hook, mod, "-cover", "-covermode=atomic")
+	file := appModule + "/main.go"
+
+	first := start(t, bin)
+	gotFirst := linesOfRecord(t, measure(t, k, first, "set-0/test-1", "/twin?n=1"))
+	if len(gotFirst[file]) == 0 {
+		t.Fatalf("first run recorded no lines for %s: %v", file, gotFirst)
+	}
+	first.stop()
+
+	info, err := os.Lstat(k.sock)
+	if err != nil {
+		t.Fatalf("expected killed app to leave control socket %s on disk: %v", k.sock, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("expected %s to remain a socket, got mode %v", k.sock, info.Mode())
+	}
+
+	second := start(t, bin)
+	gotSecond := linesOfRecord(t, measure(t, k, second, "set-0/test-2", "/unique"))
+	if len(gotSecond[file]) == 0 {
+		t.Fatalf("second run recorded no lines for %s: %v", file, gotSecond)
+	}
+}
